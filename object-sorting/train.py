@@ -14,11 +14,19 @@ Usage:
 Dataset layout: <data>/<class_name>/**/*.jpg  (use prepare_dataset.py to
 convert YOLO/COCO/VOC/zip datasets into this layout).
 
+Split: stratified 70% train / 15% validation / 15% test (seed 42). Rotated or
+augmented copies of one photo (Roboflow "name.rf.<hash>.jpg") stay in the same set.
+
 Output:
-    model.keras   the trained model
-    labels.txt    class names in the order the model outputs them
+    model.keras                   the trained model
+    labels.txt                    class names in the order the model outputs them
+    results/split_manifest.csv    which set every image went to (used by evaluate.py)
+    results/training_curves.png   loss and accuracy per epoch
+    results/training_history.json the same numbers
 """
 import argparse
+import csv
+import json
 import os
 import random
 import sys
@@ -26,6 +34,8 @@ from collections import Counter
 
 import numpy as np
 import tensorflow as tf
+
+from report_utils import file_hash, load_image, plot_curves
 
 SUPPORTED = {".jpg", ".jpeg", ".png", ".bmp", ".gif"}      # what TensorFlow can decode
 CONVERTIBLE = {".webp", ".tif", ".tiff", ".jfif"}           # prepare_dataset.py handles these
@@ -49,12 +59,13 @@ tf.random.set_seed(42)
 items, skipped = [], 0
 if not os.path.isdir(args.data):
     sys.exit(f"Dataset folder '{args.data}' not found.")
-for root, _, files in os.walk(args.data):
+for root, dirs, files in os.walk(args.data):
+    dirs.sort()                            # same order on every computer
     rel = os.path.relpath(root, args.data)
     if rel == ".":
         continue
     cls = rel.split(os.sep)[0]            # class = first folder under the dataset root
-    for f in files:
+    for f in sorted(files):
         ext = os.path.splitext(f)[1].lower()
         if ext in SUPPORTED:
             items.append((os.path.join(root, f), cls))
@@ -73,15 +84,44 @@ if too_few:
     sys.exit(f"These classes have fewer than 5 images: {too_few}")
 cidx = {c: i for i, c in enumerate(class_names)}
 
-# stratified 80/20 split
-train_items, val_items = [], []
+# stratified 70/15/15 split; copies of the same photo are never split apart
+train_items, val_items, test_items = [], [], []
+odd_to_val = True
 for c in class_names:
-    group = [it for it in items if it[1] == c]
-    random.shuffle(group)
-    n_val = max(1, int(0.2 * len(group)))
-    val_items += group[:n_val]
-    train_items += group[n_val:]
-print(f"Train: {len(train_items)}  Validation: {len(val_items)}")
+    groups = {}
+    for it in items:
+        if it[1] == c:
+            stem = os.path.basename(it[0]).split(".rf.")[0]
+            groups.setdefault(stem, []).append(it)
+    groups = list(groups.values())
+    random.shuffle(groups)
+    rest = counts[c] - round(0.7 * counts[c])
+    n_val = n_test = rest // 2
+    if rest % 2:                              # give the spare image to val / test in turn
+        n_val, n_test = n_val + odd_to_val, n_test + (not odd_to_val)
+        odd_to_val = not odd_to_val
+    val_c, test_c = [], []
+    for g in groups:
+        if len(test_c) + len(g) <= n_test:
+            test_c += g
+        elif len(val_c) + len(g) <= n_val:
+            val_c += g
+        else:
+            train_items += g
+    val_items += val_c
+    test_items += test_c
+random.shuffle(train_items)
+print(f"Train: {len(train_items)}  Validation: {len(val_items)}  Test: {len(test_items)}")
+for name, part in (("Train", train_items), ("Validation", val_items), ("Test", test_items)):
+    print(f"  {name} per class:", dict(Counter(c for _, c in part)))
+
+os.makedirs("results", exist_ok=True)
+with open(os.path.join("results", "split_manifest.csv"), "w", newline="", encoding="utf-8") as f:
+    writer = csv.writer(f)
+    writer.writerow(["path", "class", "split"])
+    for split, part in (("train", train_items), ("val", val_items), ("test", test_items)):
+        for p, c in part:
+            writer.writerow([os.path.relpath(p, args.data).replace(os.sep, "/"), c, split])
 
 with open("labels.txt", "w") as f:
     f.write("\n".join(class_names))
@@ -89,11 +129,7 @@ with open("labels.txt", "w") as f:
 
 # ------------------------------------------------------------------ input pipeline
 def load(path, label):
-    data = tf.io.read_file(path)
-    img = tf.io.decode_image(data, channels=3, expand_animations=False)
-    img.set_shape([None, None, 3])
-    img = tf.image.resize_with_pad(img, IMG[0], IMG[1])     # keeps aspect ratio
-    return tf.cast(img, tf.float32), label
+    return load_image(path, args.img), label     # letterboxed, keeps aspect ratio
 
 
 def make_ds(its, training):
@@ -156,8 +192,8 @@ def callbacks():
 
 model.compile(optimizer=tf.keras.optimizers.Adam(1e-3),
               loss="sparse_categorical_crossentropy", metrics=["accuracy"])
-model.fit(train_ds, validation_data=val_ds, epochs=args.epochs,
-          class_weight=class_weight, callbacks=callbacks())
+history1 = model.fit(train_ds, validation_data=val_ds, epochs=args.epochs,
+                     class_weight=class_weight, callbacks=callbacks())
 
 # fine-tune the top of the backbone
 base.trainable = True
@@ -165,8 +201,8 @@ for layer in base.layers[:-30]:
     layer.trainable = False
 model.compile(optimizer=tf.keras.optimizers.Adam(1e-5),
               loss="sparse_categorical_crossentropy", metrics=["accuracy"])
-model.fit(train_ds, validation_data=val_ds, epochs=args.fine_epochs,
-          class_weight=class_weight, callbacks=callbacks())
+history2 = model.fit(train_ds, validation_data=val_ds, epochs=args.fine_epochs,
+                     class_weight=class_weight, callbacks=callbacks())
 
 # ------------------------------------------------------------------ report
 y_true, y_pred = [], []
@@ -188,4 +224,12 @@ for i, c in enumerate(class_names):
     print(f"{c:<{w}}" + "".join(f"{v:>9}" for v in cm[i]) + f"   recall {recall:.0%}")
 
 model.save("model.keras")
-print("Saved model.keras and labels.txt")
+with open(os.path.join("results", "model.sha256"), "w") as f:
+    f.write(file_hash("model.keras"))     # lets evaluate.py check model and split match
+
+h1 = {k: [float(v) for v in vals] for k, vals in history1.history.items()}
+h2 = {k: [float(v) for v in vals] for k, vals in history2.history.items()}
+with open(os.path.join("results", "training_history.json"), "w") as f:
+    json.dump({"class_weight": class_weight, "phase1": h1, "phase2": h2}, f, indent=2)
+plot_curves(h1, h2, os.path.join("results", "training_curves.png"))
+print("Saved model.keras, labels.txt and results/. Now run: python evaluate.py")

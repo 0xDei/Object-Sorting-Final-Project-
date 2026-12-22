@@ -1,0 +1,20 @@
+Evaluated on: held-out test split
+Model: model.keras
+
+Accuracy: 96.0%  (145 of 151 images)
+
+Class       Precision   Recall       F1  Images
+ball            95.5%    95.5%    95.5%      44
+bottle          93.6%    97.8%    95.7%      45
+box             97.4%    97.4%    97.4%      39
+can            100.0%    91.3%    95.5%      23
+Average         96.6%    95.5%    96.0%     151
+
+Confusion matrix (rows = true, columns = predicted):
+             ball   bottle      box      can
+ball           42        1        1        0
+bottle          1       44        0        0
+box             1        0       38        0
+can             0        2        0       21
+
+At the live threshold (0.80): 136 of 151 images accepted; 136 of those correct (100.0%).
